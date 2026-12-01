@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 from pathlib import Path
 
 import numpy as np
+
+log = logging.getLogger(__name__)
 
 
 def resolve_model_dir(model: str | Path) -> Path:
@@ -22,13 +26,88 @@ def resolve_model_dir(model: str | Path) -> Path:
         try:
             return Path(snapshot_download(repo_id=s))
         except (RepositoryNotFoundError, GatedRepoError) as exc:
-            hint = (" The Pro model is not publicly released; it is available "
-                    "on request (licensing@nyra-labs.com)." if s.endswith("_pro") else "")
             raise PermissionError(
                 f"cannot access model {s!r} on the Hugging Face Hub: it does not "
                 f"exist or your account has no access (set HF_TOKEN or run "
-                f"`huggingface-cli login`).{hint}") from exc
+                f"`huggingface-cli login`).") from exc
     raise FileNotFoundError(f"model not found: {model}")
+
+
+# One Hub repo holds the shared backbone and a small folder per language:
+#   languages.json   {"backbone": "xlsr", "isolator": "isolator/denoiser.safetensors",
+#                     "languages": {"de": {"path": "de", "status": "ok"}, ...}}
+#   xlsr/            the shared XLS-R encoder
+#   isolator/        voice isolator weights for denoise=True (fetched only then)
+#   <lang>/          meta.json, model.npz, lexicon.txt, g2p.json (+ its data files)
+MULTILINGUAL_REPO = "nyralabs/nyra_forced_aligner_multilingual"
+MODELS_ENV = "NYRA_ALIGN_MODELS"      # a local copy of that repo, used instead of the Hub
+MANIFEST = "languages.json"
+
+
+def _manifest_root(language: str | None) -> Path:
+    """The multilingual repo on disk: $NYRA_ALIGN_MODELS, else the Hub snapshot with the manifest, the backbone
+    and (if given) one language folder. Other languages are not downloaded."""
+    local = os.environ.get(MODELS_ENV)
+    if local:
+        root = Path(local).expanduser()
+        if not (root / MANIFEST).exists():
+            raise FileNotFoundError(f"${MODELS_ENV}={local} has no {MANIFEST}")
+        return root
+    from huggingface_hub import snapshot_download
+    from huggingface_hub.errors import GatedRepoError, RepositoryNotFoundError
+    try:
+        root = Path(snapshot_download(repo_id=MULTILINGUAL_REPO, allow_patterns=[MANIFEST]))
+        if language is None:
+            return root
+        info = json.loads((root / MANIFEST).read_text())
+        entry = info["languages"].get(language)
+        if entry is None:
+            return root
+        return Path(snapshot_download(repo_id=MULTILINGUAL_REPO, allow_patterns=[
+            MANIFEST, f"{info.get('backbone', 'xlsr')}/*", f"{entry['path']}/*"]))
+    except (RepositoryNotFoundError, GatedRepoError) as exc:
+        raise PermissionError(
+            f"cannot access {MULTILINGUAL_REPO!r} on the Hugging Face Hub (set HF_TOKEN or run "
+            f"`huggingface-cli login`), or point ${MODELS_ENV} at a local copy.") from exc
+
+
+def resolve_isolator_weights() -> str | None:
+    """The voice isolator weights shipped in the multilingual repo (languages.json["isolator"]); downloaded only
+    when an Aligner asks for denoising. None if the repo has none or cannot be reached: the isolator package
+    then fetches its own copy."""
+    try:
+        root = _manifest_root(None)
+        rel = json.loads((root / MANIFEST).read_text()).get("isolator")
+        if not rel:
+            return None
+        if not (root / rel).exists() and not os.environ.get(MODELS_ENV):
+            from huggingface_hub import snapshot_download
+            root = Path(snapshot_download(repo_id=MULTILINGUAL_REPO,
+                                          allow_patterns=[MANIFEST, f"{Path(rel).parent.as_posix()}/*"]))
+        path = root / rel
+        return str(path) if path.exists() else None
+    except Exception as exc:  # noqa: BLE001
+        log.info("voice isolator weights not taken from %s (%s)", MULTILINGUAL_REPO, exc)
+        return None
+
+
+def available_languages() -> dict[str, dict]:
+    """Languages of the multilingual repo: {code: {"path": ..., "status": "ok" | "experimental", ...}}."""
+    return json.loads((_manifest_root(None) / MANIFEST).read_text())["languages"]
+
+
+def resolve_language_dir(language: str) -> Path:
+    """Model folder of `language` in the multilingual repo (downloads the backbone and that folder only)."""
+    root = _manifest_root(language)
+    langs = json.loads((root / MANIFEST).read_text())["languages"]
+    if language not in langs:
+        raise NotImplementedError(
+            f"language {language!r} is not available; available: {', '.join(sorted(langs))}")
+    entry = langs[language]
+    if entry.get("status", "ok") != "ok":
+        log.warning("the %r aligner is %s: %s", language, entry["status"],
+                    entry.get("note", "expect lower accuracy than the other languages"))
+    return root / entry["path"]
 
 
 class NyraModel:
@@ -81,7 +160,10 @@ class NyraModel:
             if len(parts) >= 2:
                 self.lexicon.setdefault(parts[0], []).append(parts[1:])
 
-        self.phone_map = json.loads((model_dir / "phone_map.json").read_text())
+        pm = model_dir / "phone_map.json"          # English espeak map; other languages ship g2p.json
+        self.phone_map = json.loads(pm.read_text()) if pm.exists() else {}
+        self.frontend: dict | None = self.meta.get("frontend")
+        self.language: str | None = self.meta.get("language")
         self.sound_tags: dict[str, str] = self.meta["sound_tags"]
 
         self.frame_shift = float(self.meta["frame_shift"])
@@ -95,6 +177,14 @@ class NyraModel:
         """WavLM weights: a subdirectory bundled with the model, else a Hub id."""
         name = self.meta.get("wavlm_model", "microsoft/wavlm-large")
         local = self.dir / name
+        return str(local) if local.is_dir() else name
+
+    @property
+    def backbone_path(self) -> str:
+        """Shared backbone of a multilingual model: a path relative to the
+        model folder ("../xlsr"), else a Hub id."""
+        name = self.frontend["backbone"]
+        local = (self.dir / name).resolve()
         return str(local) if local.is_dir() else name
 
     def torch_arrays(self, device: str) -> dict:

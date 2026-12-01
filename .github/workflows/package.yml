@@ -56,12 +56,9 @@ jobs:
           /tmp/nfa-wheel-test/bin/python - <<'PY'
           import nyra_align
           from nyra_align import Aligner, resolve_model
-          assert resolve_model(None) == "nyralabs/nyra_forced_aligner_en"
-          try:
-              Aligner(language="de")
-              raise SystemExit("expected NotImplementedError")
-          except NotImplementedError:
-              pass
+          assert resolve_model(None, backbone="wavlm") == "nyralabs/nyra_forced_aligner_en"
+          assert "de" in nyra_align.SUPPORTED_LANGUAGES
+          import nyra_align.lang, nyra_align.denoise
           print("nyra-forced-aligner", nyra_align.__version__)
           PY
           /tmp/nfa-wheel-test/bin/nyra-forced-aligner --help > /dev/null

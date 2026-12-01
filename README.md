@@ -1,14 +1,15 @@
-# nyra-forced-aligner
+# nyra forced aligner (multilingual)
 
 [![PyPI](https://img.shields.io/pypi/v/nyra-forced-aligner)](https://pypi.org/project/nyra-forced-aligner/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97%20models-nyralabs-yellow)](https://huggingface.co/nyralabs)
 
-**The most accurate word timing you can get for conversational speech:
-verbatim-aware, noise-robust, and fast.**
+**Precise word timing for real speech in 16 languages, and the only forced
+aligner that puts exact timestamps on vocal sound events: fillers, laughter,
+breaths, coughs and cut-off words.**
 
 [Blog post](https://nyra-labs.com/research/nyra-forced-aligner) ·
 [Paper](https://arxiv.org/abs/2610.22583) ·
-[Models](https://huggingface.co/nyralabs) ·
+[Code](https://github.com/nyrahealth/nyra-forced-aligner) ·
 [PyPI](https://pypi.org/project/nyra-forced-aligner/) ·
 [CrisperWhisper](https://github.com/nyrahealth/CrisperWhisper)
 
@@ -18,48 +19,50 @@ audio, and they quietly fall apart on the material people actually need to
 align: conversations full of `um`s, laughter, restarts and half-finished words,
 recorded in rooms that are not studios.
 
-`nyra-forced-aligner` was built for exactly that material.
+This model was built for exactly that material.
 
-- **Vocal sounds are alignable.** Fillers (`[UH]`, `[UM]`), laughter, breaths,
-  coughs and word cut-offs (`th-`) are units of the model like any phone,
-  so they get timestamps of their own instead of being smeared into the
-  neighbouring words.
+- **Vocal sound events are aligned, not smeared.** Other aligners have no way
+  to represent a laugh, a breath or an `um`: the sound is either dropped or
+  absorbed into the neighbouring words, which pushes their boundaries off.
+  Here fillers (`[UH]`, `[UM]`), laughter, breaths, sighs, coughs, sniffs,
+  lip smacks, throat clearing, yawns and word cut-offs (`th-`) are units of
+  the acoustic model like any phone, in every language. Each one gets a start
+  and an end time of its own.
 - **Made for CrisperWhisper transcripts.** Trained on the verbatim
   transcription convention of
   [CrisperWhisper 2.0](https://github.com/nyrahealth/CrisperWhisper): feed
   its output straight in and every filler, repetition and event token is
   aligned.
-- **Accurate where it matters.** 19.9 ms mean word-boundary error on
-  conversational English (Buckeye): 21% lower than the best configuration of
-  the Montreal Forced Aligner, half the error of the best ASR-with-timestamps
-  system, and the only system whose error tail drops below 1% of words before
-  100 ms.
-- **Noise-robust.** Every utterance stays aligned down to 0 dB SNR, where
-  classical aligners lose or mangle most of them. A Pro model goes further for
-  difficult recordings.
-- **Fast and longform.** Batched WavLM features, GPU emissions and a compiled
-  beam Viterbi: eight minutes of audio align in about three seconds on one
-  GPU.
+- **16 languages, one backbone.** One shared XLS-R encoder and a 5-12 MB
+  model folder per language. The encoder is downloaded and loaded once,
+  however many languages you use.
+- **Accurate on conversational speech.** 18.4 ms mean word-boundary error on
+  Buckeye, the lowest of any forced aligner we have measured.
+- **Robust to noise.** With the built-in voice isolator (`denoise=True`) the
+  same model stays accurate on noisy and reverberant recordings.
+- **Fast and longform.** About 600x real time on one GPU: a 20 s clip aligns
+  in about 30 ms. Any audio length works in one call.
 
 ## Install
 
 ```bash
 pip install nyra-forced-aligner
-
-# espeak-ng is needed to pronounce words outside the built-in 41k-word lexicon:
-#   apt install espeak-ng      (macOS: brew install espeak-ng)
+pip install "nyra-forced-aligner[ja]"        # Japanese (MeCab)
+pip install "nyra-forced-aligner[denoise]"   # voice isolator for noisy audio (CUDA)
 ```
 
-Runs on CPU, but a CUDA GPU is strongly recommended (WavLM-large front-end).
-The model is downloaded from the Hugging Face Hub on first use.
+Runs on CPU, but a CUDA GPU is strongly recommended. The shared backbone
+(about 0.5 GB) and the folder of the language you ask for are downloaded from
+the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual) on first use.
 
 ## Quickstart
 
 ```python
 from nyra_align import Aligner
 
-aligner = Aligner()                      # nyralabs/nyra_forced_aligner_en
-# aligner = Aligner(pro=True)            # noise-robust model
+aligner = Aligner()                         # English
+# aligner = Aligner(language="de")          # any of the 16 languages
+# aligner = Aligner(denoise=True)           # noisy audio
 
 result = aligner.align("interview.wav",
                        "so i [UM] i went there on on thursday [laughter]")
@@ -71,50 +74,89 @@ result.to_textgrid("interview.TextGrid")     # Praat
 result.to_json("interview.json")
 ```
 
-Any audio length works. For the best timings follow the
-[transcript conventions](#transcript-conventions) below.
+Output (illustrative):
+
+```text
+  0.410   0.580  so           w
+  0.580   0.660  i            w
+  0.660   1.120  [UM]         f
+  1.240   1.330  i            w
+  1.330   1.560  went         w
+  ...
+  2.870   3.640  [laughter]   s
+```
+
+Every word also carries its phones and a `confidence` between 0 and 1.
+`result.events` returns just the fillers, sounds and cut-offs,
+`result.silences` the pauses between words.
 
 Command line, single file or a whole corpus of paired `.wav` + `.txt`/`.lab`
 files (MFA-style layout):
 
 ```bash
 nyra-align interview.wav --text-file interview.txt --out interview.TextGrid
-nyra-align corpus_dir/ --pro --out-dir aligned/ --format textgrid
+nyra-align corpus_dir/ --language de --denoise --out-dir aligned/ --format textgrid
 ```
 
-### Transcript conventions
+## Noisy audio
 
-The aligner can only place what the transcript contains, so for the best
-timings the transcript should be **verbatim: write what you hear.**
+For noisy, reverberant or phone recordings, switch on the built-in voice
+isolator. It cleans the audio before alignment; the timestamps refer to the
+original recording.
 
-- **Cut-offs.** Interrupted words and word fragments are marked with a
-  trailing hyphen: `th-`, `w-`, `resched-`.
-- **Fillers.** Filled pauses are bracketed and upper-cased: `[UH]`, `[UM]`.
-- **Vocal sound events.** Non-speech sounds are bracketed: `[laughter]`,
-  `[cough]`, `[breath]`, `[sigh]`, `[sniff]`, `[lipsmack]`,
-  `[throatclearing]`, `[yawn]`, `[noise]`.
-- **Numbers, dates, times and emails** are written out exactly as spoken
-  (`March third at nine thirty`), not as digits or symbols.
-- **Everything else** is transcribed word for word. Normal casing and
-  punctuation are fine (the aligner ignores both); repetitions, false starts,
-  fillers, fragments and sounds are all left in place.
+```python
+from nyra_align import Aligner
+
+aligner = Aligner(language="en", denoise=True)      # needs a CUDA GPU
+
+result = aligner.align("street_interview.wav",
+                       "yeah so [UM] we we moved here in two thousand nine [laughter]")
+for w in result.words:
+    print(f"{w.start:7.3f} {w.end:7.3f}  {w.word:<12s} {w.type}  {w.confidence:.2f}")
+```
+
+```bash
+pip install "nyra-forced-aligner[denoise]"
+nyra-align street_interview.wav --text-file street_interview.txt --denoise --out street_interview.TextGrid
+```
+
+The isolator is loaded once per process and shared by every `Aligner`, so
+several languages can run with `denoise=True` side by side. On clean audio it
+changes the result very little (see [Under noise](#under-noise)), so leave it
+off there and save the time: alignment alone runs at about 600x real time,
+with the isolator at about 60x.
+
+## Vocal sound events
+
+The transcript tells the aligner what to place, so it should be **verbatim:
+write what you hear.**
+
+| In the audio | Write | Type in the result |
+|--------------|-------|--------------------|
+| Filled pauses | `[UH]`, `[UM]` | `f` |
+| Laughter, breath, sigh, cough, sniff, lip smack, throat clearing, yawn, sneeze | `[laughter]`, `[breath]`, `[sigh]`, `[cough]`, `[sniff]`, `[lipsmack]`, `[throatclearing]`, `[yawn]`, `[sneeze]` | `s` |
+| Interrupted words and fragments | trailing hyphen: `th-`, `w-`, `resched-` | `c` |
+| Everything else | word for word, repetitions and false starts included | `w` |
 
 ```text
 so we we need to, to reschedule the th- Thursday meeting to [UH] March third at nine thirty [laughter]
 ```
 
-What happens when a transcript deviates: a word that was spoken but is missing
-from the transcript gets absorbed into its neighbours, and a word in the
-transcript that was never spoken is squeezed into a few frames, so both shift
-the surrounding boundaries. Event tags are matched in any casing; a tag the
-model does not know (`[music]`) is left out and listed in `result.skipped`,
-as is any token that cannot be pronounced.
+Normal casing and punctuation are fine; the aligner ignores both. Numbers,
+dates and times are written out as spoken. A word that was spoken but is
+missing from the transcript gets absorbed into its neighbours, and a word that
+was never spoken is squeezed into a few frames, so both shift the surrounding
+boundaries. A tag the model does not know (`[music]`) is left out and listed
+in `result.skipped`. English additionally knows `[noise]`, `[crying]` and
+`[scream]`.
 
-### With CrisperWhisper 2.0
+## With CrisperWhisper 2.0
 
 [CrisperWhisper 2.0](https://github.com/nyrahealth/CrisperWhisper) produces
-transcripts in exactly this convention, so its verbatim output can be aligned
-as is:
+transcripts in exactly this convention: it writes down fillers, repetitions,
+cut-offs and vocal events as they were said. Its verbatim output can be
+aligned as is, which gives every word *and* every sound event a precise start
+and end:
 
 ```python
 from crisperwhisper import CrisperWhisperModel
@@ -122,218 +164,207 @@ from nyra_align import Aligner
 
 audio = "interview.wav"
 transcript = CrisperWhisperModel("large").transcribe(audio, language="en").text
-result = Aligner().align(audio, transcript)
+# "so i [UM] i went there on on thursday [laughter]"
 
-for w in result.words:
+result = Aligner(language="en").align(audio, transcript)
+
+for w in result.events:                       # fillers, laughter, cut-offs
     print(f"{w.start:7.3f} {w.end:7.3f}  {w.word}")
 result.to_textgrid("interview.TextGrid")
 ```
 
-### Models
+```bash
+pip install "crisperwhisper[transformers]" nyra-forced-aligner
+```
 
-| Shorthand | Hugging Face ID | Use it for |
-|-----------|-----------------|------------|
-| `Aligner()` (default) | `nyralabs/nyra_forced_aligner_en` | Clean and lightly noisy audio; most accurate on clean speech |
-| `Aligner(pro=True)` | `nyralabs/nyra_forced_aligner_en_pro` | **Pro**: roughly the same accuracy on clean speech, meaningfully more robust to noise and adverse acoustic conditions. Not publicly released; available on request |
+For another language, pass the same `language` to both.
 
-Only English is available at the moment; `Aligner(language="de")` raises
-`NotImplementedError`.
+## Languages
 
-## Performance
+| Language | Code | Pronunciations | Size |
+|----------|------|----------------|-----:|
+| English | `en` | lexicon + eSpeak | 6 MB |
+| German | `de` | dictionary + eSpeak | 12 MB |
+| French | `fr` | eSpeak + unit map | 5 MB |
+| Spanish | `es` | eSpeak + unit map | 5 MB |
+| Italian | `it` | eSpeak + unit map | 5 MB |
+| Dutch | `nl` | eSpeak + unit map | 5 MB |
+| Polish | `pl` | eSpeak + unit map | 6 MB |
+| Portuguese | `pt` | eSpeak + unit map | 5 MB |
+| Russian | `ru` | eSpeak + unit map | 8 MB |
+| Swedish | `sv` | NST lexicon + eSpeak | 10 MB |
+| Danish | `da` | NST lexicon + eSpeak | 7 MB |
+| Turkish | `tr` | eSpeak + unit map | 6 MB |
+| Ukrainian | `uk` | spelling rules + eSpeak | 7 MB |
+| Greek | `el` | eSpeak + unit map | 5 MB |
+| Japanese | `ja` | MeCab + kana rules | 5 MB |
+| Korean | `ko` | hangul rules + eSpeak | 7 MB |
 
-Mean absolute word-boundary error on **Buckeye** (conversational English,
-2,008 test recordings, 80,475 words), lower is better. Every system is scored
-with the same protocol: DP word matching on canonicalized forms, laughter
-tokens excluded, MAE = mean over words of (|onset error| + |offset error|)/2.
+All 16 share `xlsr/` (458 MB). `Aligner(language=...)` downloads that folder
+once plus the folder of the language; several `Aligner` objects in one process
+share one backbone in memory. Words outside a language's lexicon are
+pronounced by the language's own grapheme-to-phoneme rules, the same ones used
+in training.
 
-| # | System | Type | MAE (ms) | ≤25 ms | ≤50 ms | ≤100 ms | mIoU |
-|--:|--------|------|---------:|-------:|-------:|--------:|-----:|
-| 1 | **nyra_forced_aligner_en** | forced aligner | **19.9** | **79.5%** | **93.7%** | **98.3%** | **0.830** |
-| 2 | Montreal Forced Aligner `english_us_arpa`, wide beam¹ | forced aligner | 25.3 | 76.7% | 92.2% | 97.3% | 0.826 |
-| 3 | Montreal Forced Aligner `english_mfa`, wide beam¹ | forced aligner | 35.6 | 71.3% | 87.5% | 95.2% | 0.790 |
-| 4 | CrisperWhisper 2.0 | ASR | 38.7 | 54.2% | 78.7% | 91.7% | 0.717 |
-| 5 | Qwen3-ForcedAligner-0.6B | forced aligner | 39.5 | 52.8% | 85.9% | 96.6% | 0.711 |
-| 6 | xAI Grok Speech-to-Text | ASR | 45.5 | 58.3% | 82.8% | 94.0% | 0.630 |
-| 7 | Montreal Forced Aligner `english_us_arpa`, default beam | forced aligner | 48.0 | 75.2% | 90.4% | 95.6% | 0.810 |
-| 8 | Montreal Forced Aligner `english_mfa`, default beam | forced aligner | 48.9 | 70.7% | 86.7% | 94.3% | 0.782 |
-| 9 | MMS-FA (torchaudio) | forced aligner | 53.0 | 57.5% | 81.3% | 92.8% | 0.620 |
-| 10 | ElevenLabs Scribe v2 | ASR | 57.8 | 47.6% | 75.8% | 94.8% | 0.540 |
-| 11 | Charsiu | forced aligner | 70.3 | 51.8% | 68.5% | 85.1% | 0.649 |
-| 12 | NeMo Forced Aligner | forced aligner | 72.6 | 26.8% | 49.8% | 79.3% | 0.443 |
-| 13 | WhisperX (wav2vec2 alignment) | forced aligner | 80.9 | 35.1% | 68.1% | 94.1% | 0.456 |
-| 14 | CTC-Segmentation | forced aligner | 81.0 | 41.5% | 69.5% | 89.3% | 0.635 |
-| 15 | Deepgram Nova-3 | ASR | 86.9 | 18.1% | 36.4% | 68.9% | 0.496 |
-| 16 | Cartesia Ink-Whisper | ASR | 124.8 | 36.0% | 60.4% | 82.8% | 0.598 |
+## Performance (English)
 
-<sub>**MAE** is over the per-word error (|onset error| + |offset
-error|)/2. The **≤ t ms** columns follow the convention of Rousso et
-al. (2024): the share of words whose *end* timestamp is within t of the
-reference (one boundary, not the per-word mean). **Forced aligners** are given
-the reference words and only predict their timing; every word is scored. **ASR** systems produce their own words, which
-are text-aligned to the reference, and only matched words are scored
-(88–93% of words), so their timing is judged independently of their
-transcription errors. ¹ MFA's shipped default beam (10) prunes the correct
-path on conversational speech; the "wide beam" rows use `beam 400 / retry
-4000`, the best configuration we found for it.</sub>
+Measured with the
+[nyra speech timing benchmark](https://github.com/nyrahealth/nyra_speech_timing_benchmark)
+on three test sets with hand-labelled word boundaries: **Buckeye**
+(conversational, 2,008 recordings, 80k words), **TIMIT** (read sentences,
+1,626 recordings, 14k words) and **FluencyBank** (stuttered speech, 300
+recordings, 5.5k words). Every system gets the reference transcript and is
+scored with the same protocol. MAE is the mean absolute word-boundary error;
+≤ t ms is the share of words whose boundaries are within t of the reference
+(F1 at that collar).
 
-The mean hides where the difference really is. Averaged over all words, most
-systems are within a few tens of milliseconds; the gap is in the **tail**, the
-words that are misaligned by 100 ms or more, which is what breaks downstream
-use. Each curve shows the share of words whose per-word error (mean of the
-onset and offset errors, the quantity behind MAE) is larger than *t*; note
-this is not the single-boundary ≤ t ms column of the table:
+**Buckeye** (conversational speech)
 
-![Buckeye word-boundary error tails](docs/buckeye_ccdf.png)
+| System | MAE (ms) | ≤25 ms | ≤50 ms | ≤100 ms |
+|--------|---------:|-------:|-------:|--------:|
+| **nyra forced aligner** (this package) | **18.4** | **65.7%** | **90.7%** | **97.9%** |
+| **nyra forced aligner + voice isolator** (`denoise=True`) | 18.9 | **65.7%** | 90.6% | **97.9%** |
+| Montreal Forced Aligner `english_us_arpa`, wide beam | 25.3 | 61.3% | 86.7% | 95.6% |
+| Qwen3-ForcedAligner-0.6B | 39.4 | 28.7% | 74.9% | 94.3% |
+| MMS-FA (torchaudio) | 52.7 | 15.2% | 49.9% | 86.5% |
+| WhisperX (wav2vec2 alignment) | 89.8 | 0.9% | 7.9% | 48.6% |
+
+**TIMIT** (read speech)
+
+| System | MAE (ms) | ≤25 ms | ≤50 ms | ≤100 ms |
+|--------|---------:|-------:|-------:|--------:|
+| **nyra forced aligner** (this package) | **18.5** | **60.5%** | 86.5% | **97.9%** |
+| **nyra forced aligner + voice isolator** (`denoise=True`) | **18.5** | **60.5%** | **86.6%** | **97.9%** |
+| Montreal Forced Aligner `english_us_arpa`, wide beam | 18.6 | 58.3% | 84.5% | 96.9% |
+| Qwen3-ForcedAligner-0.6B | 30.1 | 26.6% | 70.8% | 95.0% |
+| MMS-FA (torchaudio) | 37.3 | 17.4% | 51.3% | 93.2% |
+| WhisperX (wav2vec2 alignment) | 64.8 | 2.8% | 13.3% | 59.5% |
+
+**FluencyBank** (stuttered speech)
+
+| System | MAE (ms) | ≤25 ms | ≤50 ms | ≤100 ms |
+|--------|---------:|-------:|-------:|--------:|
+| **nyra forced aligner** (this package) | **73.7** | **34.4%** | **70.4%** | **87.2%** |
+| **nyra forced aligner + voice isolator** (`denoise=True`) | 75.0 | 32.0% | 69.3% | 86.3% |
+| Montreal Forced Aligner `english_us_arpa`, wide beam | 121.5 | 28.7% | 58.2% | 76.3% |
+| Qwen3-ForcedAligner-0.6B | 109.4 | 14.3% | 44.6% | 73.7% |
+| MMS-FA (torchaudio) | 154.8 | 12.1% | 37.5% | 65.0% |
+| WhisperX (wav2vec2 alignment) | 171.8 | 2.3% | 7.5% | 39.6% |
+
 
 ### Under noise
 
-The same Buckeye recordings with added noise, at signal-to-noise ratios from
-20 dB down to 0 dB (MAE in ms). MUSAN is real noise recordings; Gaussian is
-white noise, which the model never saw in training.
+The same three sets with white Gaussian noise added, from 30 dB down to 0 dB
+signal-to-noise ratio, without and with the voice isolator. Each cell is
+MAE in ms / share of words within 50 ms.
 
-| System | MUSAN 20 | 10 | 5 | 0 dB | Gauss 20 | 10 | 5 | 0 dB |
-|--------|---:|---:|---:|---:|---:|---:|---:|---:|
-| **nyra_forced_aligner_en** | 20.0 | 22.2 | 26.9 | 56.3 | 20.2 | 25.3 | 38.9 | 110.9 |
-| CrisperWhisper 2.0² | 38.7 | 42.4 | 48.0 | 55.7 | 40.1 | 50.9 | 67.3 | 103.4 |
-| Qwen3-ForcedAligner-0.6B | 40.6 | 54.3 | 78.7 | 153.9 | 43.4 | 85.2 | 153.9 | 339.2 |
-| MMS-FA (torchaudio) | 52.8 | 54.9 | 57.7 | 67.0 | 52.0 | 55.2 | 61.0 | 86.1 |
-| Montreal Forced Aligner `english_us_arpa`, wide beam | 33.3 | 65.3 | 127.2 | 281.2 | 36.2 | 74.4 | 156.3 | 416.9 |
-| WhisperX (wav2vec2 alignment) | 81.7 | 90.4 | 138.1 | 468.5 | 84.2 | 126.3 | 415.2 | 2720.6 |
+| Set | Voice isolator | clean | 30 dB | 20 dB | 10 dB | 5 dB | 0 dB |
+|-----|----------------|---:|---:|---:|---:|---:|---:|
+| Buckeye | off | 18.4 / 91% | 18.4 / 91% | 18.7 / 90% | 22.9 / 88% | 32.0 / 81% | 73.4 / 65% |
+| Buckeye | **on** | 18.9 / 91% | 18.8 / 91% | 18.9 / 90% | 20.6 / 89% | 24.3 / 86% | 34.0 / 80% |
+| TIMIT | off | 18.5 / 87% | 18.4 / 86% | 18.4 / 87% | 19.9 / 84% | 23.8 / 79% | 38.4 / 63% |
+| TIMIT | **on** | 18.5 / 87% | 18.5 / 86% | 18.5 / 86% | 19.2 / 86% | 20.9 / 83% | 26.4 / 75% |
+| FluencyBank | off | 73.7 / 70% | 72.7 / 70% | 76.3 / 69% | 90.5 / 62% | 109.5 / 53% | 166.3 / 37% |
+| FluencyBank | **on** | 75.0 / 69% | 77.1 / 68% | 76.6 / 67% | 79.9 / 66% | 90.9 / 62% | 113.4 / 54% |
 
-<sub>² CrisperWhisper 2.0 is an ASR system: at 0 dB it still recognises only
-29% of the words, and only those are scored. All forced aligners above keep
-100% of words at every SNR.</sub>
+`Aligner(denoise=True)` runs the
+[Inworld Voice Isolator](https://github.com/inworld-ai/voice-isolator)
+(Apache-2.0) on the audio before the features are extracted, through a faster
+inference path with the same weights (about 60x real time on one GPU). The
+weights are part of the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual) (`isolator/`, 256 MB) and are downloaded
+the first time denoising is used. It needs a CUDA GPU and
+`pip install "nyra-forced-aligner[denoise]"`.
 
-`nyra_forced_aligner_en_pro` delivers roughly the same accuracy on clean speech
-and is meaningfully more robust to noise and adverse acoustic conditions.
+TIMIT under the same noise next to other forced aligners:
 
-Results on read speech (TIMIT) and stuttered speech (FluencyBank), the full
-set of ablations, and how the models are trained are in the paper.
+| Mean absolute error (ms) | 30 dB | 20 dB | 10 dB | 5 dB | 0 dB |
+|--------|---:|---:|---:|---:|---:|
+| **nyra forced aligner + voice isolator** | 18.5 | 18.5 | 19.2 | 20.9 | 26.4 |
+| **nyra forced aligner** | 18.4 | 18.4 | 19.9 | 23.8 | 38.4 |
+| Montreal Forced Aligner `english_us_arpa`, wide beam | 17.9 | 20.7 | 39.5 | 71.6 | 152.4 |
+| Qwen3-ForcedAligner-0.6B | 29.5 | 30.4 | 44.6 | 74.5 | 124.0 |
+| MMS-FA (torchaudio) | 37.4 | 37.6 | 38.3 | 39.4 | 43.5 |
+| WhisperX (wav2vec2 alignment) | 68.2 | 70.8 | 76.4 | 95.9 | 316.2 |
 
-## What else is in the box
+| Words within 50 ms / within 100 ms | 30 dB | 20 dB | 10 dB | 5 dB | 0 dB |
+|--------|---:|---:|---:|---:|---:|
+| **nyra forced aligner + voice isolator** | 86.5% / 97.8% | 86.4% / 97.8% | 85.5% / 97.3% | 83.0% / 96.1% | 75.4% / 91.9% |
+| **nyra forced aligner** | 86.5% / 97.9% | 86.7% / 97.8% | 84.5% / 96.6% | 79.0% / 93.5% | 62.6% / 83.2% |
+| Montreal Forced Aligner `english_us_arpa`, wide beam | 85.7% / 96.7% | 81.5% / 93.7% | 59.1% / 80.8% | 40.2% / 63.7% | 19.9% / 37.9% |
+| Qwen3-ForcedAligner-0.6B | 72.3% / 95.3% | 70.8% / 94.2% | 51.5% / 82.5% | 29.7% / 60.7% | 13.2% / 34.6% |
+| MMS-FA (torchaudio) | 51.1% / 93.1% | 50.8% / 93.0% | 50.3% / 92.1% | 49.5% / 90.8% | 46.9% / 86.6% |
+| WhisperX (wav2vec2 alignment) | 12.2% / 56.7% | 11.1% / 54.3% | 8.9% / 49.2% | 6.1% / 40.0% | 1.6% / 14.1% |
+
+## Options
 
 | Option | What it does |
 |--------|--------------|
-| `Aligner(pro=True)` | Noise-robust model |
+| `Aligner(language="de")` | One of the 16 languages; the backbone is shared between them |
+| `Aligner(denoise=True)` | Voice isolator on the audio before alignment |
 | `Aligner(device="cuda" / "cpu")` | Device selection (auto by default) |
-| `Aligner(precision="fp32")` | WavLM in fp32 instead of fp16; bit-exact parity with the reference implementation (fp16 moves ≤30 ms on ~0.5% of word boundaries) |
-| `Aligner(wavlm_batch=16)` | Batch size for the 30 s WavLM windows on long audio (tune to VRAM) |
-| `aligner.align_features(feats, text)` | Re-align a transcript against cached features (decode is ~6 ms per 3.5 s utterance) |
-| `w.confidence` | 0-1 per word: how well the audio under the word fits it. Low values point at transcript errors and at words displaced by untranscribed speech next to them (see below) |
-| `result.events` | Just the filler / laughter / cut-off tokens |
+| `Aligner(precision="fp32")` | Backbone in fp32 instead of fp16 |
+| `Aligner(wavlm_batch=16)` | Batch size for the 30 s backbone windows on long audio (tune to VRAM) |
+| `aligner.align_features(feats, text)` | Re-align a transcript against cached features |
+| `w.confidence` | 0-1 per word: how well the audio under the word fits it. Low values point at transcript errors and at words displaced by untranscribed speech next to them |
+| `result.events` | Just the filler / sound / cut-off tokens |
 | `result.silences` | Silence segments between words |
+| `nyra_align.available_languages()` | The languages in the repository |
+| `NYRA_ALIGN_MODELS=/path/to/repo` | Use a local copy of the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual) instead of the Hub |
 
-### Word confidence
+**Word confidence.** Per 10 ms frame the aligner compares the likelihood of
+the sound it placed there with that of the best-fitting sound of the whole
+model, and maps the mean gap over the word's frames to a value between 0 and
+1. A word that really is where it was placed scores close to 1; a
+transcription error, or a correct word pushed onto the wrong audio, scores
+close to 0. Look at runs rather than single words: one low word in a fluent
+stretch is usually a fast or reduced word, several in a row point at speech
+the transcript leaves out or gets wrong. It is a fit score to rank and filter
+by, not a probability, and it does not change the timestamps.
 
-Every word carries a `confidence` between 0 and 1 that says how well the audio
-under the word fits the word the transcript claims is there. Per 10 ms frame,
-the aligner compares the log-likelihood of the sound it placed there with that
-of the best-fitting sound of the whole model; the mean gap over the word's
-frames is mapped through `exp(-gap / 10)`. A word that really is in the audio
-where it was placed scores close to 1; a word that is not (a transcription
-error, or a correct word pushed onto the wrong audio) scores close to 0.
-
-**How to read it.** Measured on Buckeye (conversational English) with
-correct and deliberately corrupted transcripts:
-
-| Confidence | Share of correct words | Share of wrong words | What it usually means |
-|---|---:|---:|---|
-| 0.8 - 1.0 | 67% | 3% | The word is there, and its timing can be trusted. |
-| 0.5 - 0.8 | 24% | 3% | Almost always fine: fast, reduced or mumbled speech. |
-| 0.3 - 0.5 | 5% | 8% | Worth a look if timing matters. |
-| below 0.3 | 4% | 87% | Probably wrong: misheard or missing from the transcript, or displaced by speech next to it that the transcript leaves out. |
-
-"Wrong words" are substituted words, words of an unrelated transcript, and
-correct words misplaced by more than 100 ms because nearby speech was not
-transcribed. A cut-off at 0.5 catches 99% of substituted words, 93% of the
-misplaced ones and 96% of an unrelated transcript's words, and flags about
-10% of correct words.
-
-**What to do with it.**
-
-- **Look at runs, not single words.** One low word in a fluent stretch is
-  usually a fast or reduced word. Several low words in a row point at the
-  transcript: speech it leaves out, or a passage it gets wrong. In 10
-  minutes of correctly transcribed Buckeye the longest run below 0.5 was 5
-  words; leaving 2 minutes of speech untranscribed produced a run of 55.
-- **Expect lower values for some token types.** Cut-offs (`th-`) are
-  fragments by definition (median 0.33 on correct transcripts), very short
-  words under 100 ms score lower (median 0.76) than longer ones (0.88), and
-  fillers sit a little lower (0.77) than words (0.87). Judge these against
-  their own type, not against the 0.5 line.
-- **Use it to rank and filter, not as a probability.** It is a fit score,
-  not the probability that the word is correct. Filter words below a
-  threshold before training on the timestamps, or send the lowest-scoring
-  stretches to a human. The values are calibrated on conversational
-  speech in ordinary recording conditions, not on very noisy audio; there,
-  compare words within a recording rather than against fixed thresholds.
-- **It does not change the alignment.** The timestamps are the same with or
-  without it; a low score is a warning, not a correction.
-
-### Long recordings
-
-Any length works in one call. Since 0.2.3 the 30 s WavLM windows are stitched
-on the exact 20 ms grid; 0.2.2 and earlier lost 20 ms every 29 s on recordings
-longer than 30 s (2.3 s after an hour). Measured on an hour of Buckeye, the
-mean word-boundary error is the same whether it is aligned in one call or in
-15 s pieces:
-
-| Same hour of Buckeye, aligned... | 0.2.2 | 0.2.3 |
-|---|---:|---:|
-| in ~15 s pieces | 17.2 ms | 17.2 ms |
-| in ~1 min pieces | 23.9 ms | 16.8 ms |
-| in ~10 min pieces | 197.5 ms | 16.5 ms |
-| in one call | 1154.9 ms | 16.7 ms |
-
-### Leading silence
-
-Since 0.2.5 the aligner puts 0.24 s of silence in front of the audio before
-computing features and drops those frames again, so timestamps are unchanged.
-Without it, the model's first frames have no left context and do not look like
-the silence they are: on TIMIT, whose recordings open with 0.1-0.2 s of silence,
-the first word absorbed it, with a mean error of 77 ms on its start. Measured
-with [FA-Bench](https://github.com/olewave/fa-bench) (word MAE over boundaries,
-word timestamp F1 at 20 ms):
-
-| | 0.2.4 | 0.2.5 |
-|---|---:|---:|
-| TIMIT core test, word MAE | 27.0 ms | **24.1 ms** |
-| TIMIT, first word's start | 76.8 ms | **45.5 ms** |
-| TIMIT, word timestamp F1 | 0.686 | 0.681 |
-| Buckeye test, word MAE | 20.6 ms | **19.9 ms** |
-| Buckeye, word timestamp F1 | 0.729 | 0.727 |
-
-Longer pads, and a pad at the end as well, were measured and did worse.
+**Long recordings.** Any length works in one call. The audio is processed in
+30 s windows that are stitched on the exact frame grid, so timestamps do not
+drift: an hour aligned in one call is as accurate as the same hour aligned in
+15 s pieces.
 
 ## How it works
 
-The full story is in the deep-dive post:
+Hidden states of a frozen XLS-R encoder (layers 18, 8 and 14) are projected
+by a supervised LDA onto 40 dimensions and modelled by a triphone GMM-HMM
+whose inventory holds the vocal-event units next to the language's phones.
+For a transcript the package builds the alignment graph (optional silence
+between words, full context across word boundaries) and runs a compiled beam
+Viterbi over the model's likelihoods, with a beam ladder so that no utterance
+is ever silently dropped. There is no Kaldi or other external toolkit at
+inference.
 
-- [The nyra forced aligner: precise word timing for real conversational speech](https://nyra-labs.com/research/nyra-forced-aligner).
-  Why classical aligners break on spontaneous and noisy speech, how frozen
-  WavLM features, vocal-event units and a noise-pooled projection fix it, and
-  how the model bootstraps itself from verbatim transcripts without any
-  manual boundary labels.
+Repository layout:
 
-In short: WavLM-large hidden states are projected by a supervised LDA onto 40
-dimensions and modelled by a triphone GMM-HMM whose inventory holds 15
-vocal-event units next to the 39 English phones. At inference the package
-builds the alignment graph for the transcript (optional silence between words,
-full context across word boundaries) and runs a compiled beam Viterbi over the
-model's likelihoods, with a beam ladder so that no utterance is ever silently
-dropped. Words outside the built-in lexicon are phonemized with espeak through
-the same mapping used at training time.
+```
+languages.json     the languages available
+xlsr/              shared backbone: XLS-R 300M, layers 1-18 of 24, fp16
+isolator/          voice isolator weights, downloaded only for denoise=True
+<language>/        meta.json, model.npz, lexicon.txt, pronunciation data
+```
+
+## Limitations
+
+- The transcript has to match the audio. Missing or extra words shift the
+  boundaries around them; `confidence` flags such places.
+- Accuracy is reported for English only.
+- The voice isolator needs a CUDA GPU.
 
 ## License
 
-The model files are released under the
-[nyra health Non-Commercial Research License](https://huggingface.co/nyralabs/nyra_forced_aligner_en/blob/main/LICENSE.md):
-free for research and other non-commercial use. This license covers the
-model **and the alignments it produces**: any commercial use of the
-timestamps, and any use of them to train, fine-tune or otherwise improve
-models intended for commercial use, requires a commercial license. The Pro
-model is available under commercial license only. For commercial licensing
-of either, [contact nyra health](mailto:licensing@nyra-labs.com).
+The model files in the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual) are released under the
+[nyra health Non-Commercial Research License](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual/blob/main/LICENSE.md): free for research
+and other non-commercial use. The license covers the model **and the
+alignments it produces**: any commercial use of the timestamps, and any use of
+them to train, fine-tune or otherwise improve models intended for commercial
+use, requires a commercial license.
+[Contact nyra health](mailto:licensing@nyra-labs.com).
 
-The model repositories bundle Microsoft's WavLM-large weights, redistributed
-unchanged under their upstream license.
+The inference code (`nyra-forced-aligner`) is MIT-licensed. `xlsr/` is a
+shortened copy of `facebook/wav2vec2-xls-r-300m` (Apache-2.0); `isolator/`
+holds the unchanged Inworld Voice Isolator v1 weights (Apache-2.0, © Inworld
+AI, with their LICENSE and NOTICE); the Swedish and Danish pronunciation
+lexica derive from the NST lexica (CC0).

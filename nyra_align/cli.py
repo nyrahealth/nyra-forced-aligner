@@ -1,10 +1,11 @@
 """Command-line interface.
 
-Single file (published English model by default; --pro = noise-robust):
+Single file (English by default):
     nyra-align audio.wav --text "so i uhm [laughter] went there" --out out.TextGrid
+    nyra-align audio.wav --language de --text "also ich [UH] war dort" --denoise
 
 Corpus mode (paired audio + .txt/.lab transcripts, MFA-style layout):
-    nyra-align corpus_dir/ --pro --out-dir aligned/ --format json
+    nyra-align corpus_dir/ --denoise --out-dir aligned/ --format json
 """
 
 from __future__ import annotations
@@ -30,8 +31,13 @@ def main() -> None:
     ap.add_argument("input", help="audio file or corpus directory")
     ap.add_argument("--model", default=None,
                     help="model dir or Hub id (default: published model for --language)")
-    ap.add_argument("--language", default="en", help="alignment language (only 'en' so far)")
-    ap.add_argument("--pro", action="store_true", help="use the noise-robust model")
+    ap.add_argument("--language", default="en", help="alignment language: en de fr es it nl pl pt ru sv da tr uk el ja ko")
+    ap.add_argument("--denoise", action="store_true",
+                    help="run the voice isolator on the audio first (CUDA, [denoise] extra)")
+    ap.add_argument("--backbone", choices=["xlsr", "wavlm"], default=None,
+                    help="wavlm = the first English models; default: shared XLS-R")
+    ap.add_argument("--precision", choices=["fp16", "bf16", "fp32"], default=None,
+                    help="backbone precision (fp16 on CUDA, fp32 on CPU)")
     ap.add_argument("--text", default=None, help="transcript string")
     ap.add_argument("--text-file", default=None, help="transcript file")
     ap.add_argument("--out", default=None, help="output file (single mode)")
@@ -42,8 +48,10 @@ def main() -> None:
 
     from .aligner import Aligner
 
-    aligner = Aligner(args.model, language=args.language, pro=args.pro,
-                      device=args.device)
+    aligner = Aligner(args.model, language=args.language,
+                      backbone=args.backbone, device=args.device,
+                      precision=args.precision,
+                      denoise=True if args.denoise else None)
     inp = Path(args.input)
 
     if inp.is_dir():

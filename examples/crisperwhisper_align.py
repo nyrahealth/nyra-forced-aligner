@@ -10,7 +10,7 @@ every word AND every filler / vocal sound gets a precise start and end time.
     pip install nyra-forced-aligner
 
     python examples/crisperwhisper_align.py interview.wav --out interview.TextGrid
-    python examples/crisperwhisper_align.py interview.wav --pro      # noisy audio
+    python examples/crisperwhisper_align.py interview.wav --denoise  # noisy audio
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("audio")
-    ap.add_argument("--pro", action="store_true", help="noise-robust aligner model")
+    ap.add_argument("--denoise", action="store_true", help="voice isolator in front (noisy audio, CUDA)")
     ap.add_argument("--language", default="en")
     ap.add_argument("--cw-model", default="large",
                     help="CrisperWhisper 2.0 size or Hub id (large / turbo / medium / small)")
@@ -40,7 +40,7 @@ def main() -> None:
 
     # 2) force-align that transcript; casing, punctuation, [um]/[UM] and "th-"
     #    cut-offs are handled by the aligner's tokenizer
-    aligner = Aligner(language=args.language, pro=args.pro)
+    aligner = Aligner(language=args.language, denoise=args.denoise)
     result = aligner.align(args.audio, tr.text)
 
     # 3) side by side. Both lists follow transcript order; tokens the aligner

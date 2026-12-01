@@ -1,4 +1,10 @@
-"""Front-end: WavLM feature extraction + the model's projection chain.
+"""Front-end: backbone feature extraction + the model's projection chain.
+
+Two front ends, chosen by the model's meta.json:
+  "frontend" present   shared XLS-R backbone, several layers (extract_frontend):
+                       the multilingual models
+  otherwise            WavLM-large layer 23 (extract_wavlm): the first English
+                       models, described below
 
 Mirrors the training/eval feature path exactly:
   waveform (16 kHz mono)
@@ -58,16 +64,126 @@ def stitch_windows(starts: list[int], window_feats: list) -> "torch.Tensor":
     return torch.cat(pieces, dim=0)
 
 
+# Backbones are shared by every Aligner of a process: several languages (or
+# several Aligner objects) load the feature extractor once per device/precision.
+_BACKBONES: dict[tuple, "torch.nn.Module"] = {}
+
+
 def load_wavlm(model_name: str = "microsoft/wavlm-large",
                device: str = "cpu",
                dtype: "torch.dtype | None" = None) -> "torch.nn.Module":
-    from transformers import WavLMModel
-    model = WavLMModel.from_pretrained(model_name)
+    key = ("wavlm", str(model_name), str(device), str(dtype or torch.float32))
+    if key not in _BACKBONES:
+        from transformers import WavLMModel
+        model = WavLMModel.from_pretrained(model_name)
+        model.eval()
+        model.to(device)
+        if dtype is not None and dtype != torch.float32:
+            model.to(dtype)
+        _BACKBONES[key] = model
+    return _BACKBONES[key]
+
+
+def load_backbone(path: str, layers: list[int], device: str = "cpu",
+                  dtype: "torch.dtype | None" = None) -> "torch.nn.Module":
+    """The shared wav2vec2-style encoder (XLS-R) of the multilingual models.
+
+    Only the hidden states listed in `layers` are used, so the transformer is
+    cut after layer max(layers) (the released backbone already is). XLS-R
+    normalises before each layer and once more after the last one; that final
+    layer norm is removed, which makes hidden_states[max(layers)] of the cut
+    model equal to the same hidden state of the full one.
+    """
+    top = max(layers)
+    key = ("w2v2", str(path), top, str(device), str(dtype or torch.float32))
+    if key in _BACKBONES:
+        return _BACKBONES[key]
+    from transformers import AutoModel
+    model = AutoModel.from_pretrained(path, torch_dtype=dtype or torch.float32)
+    enc = model.encoder
+    if len(enc.layers) < top:
+        raise ValueError(f"backbone {path} has {len(enc.layers)} layers, the model needs {top}")
+    enc.layers = enc.layers[:top]
+    model.config.num_hidden_layers = top
+    if getattr(model.config, "do_stable_layer_norm", False):
+        enc.layer_norm = torch.nn.Identity()
     model.eval()
     model.to(device)
-    if dtype is not None and dtype != torch.float32:
-        model.to(dtype)
+    _BACKBONES[key] = model
     return model
+
+
+def window_starts(num_samples: int) -> list[int]:
+    """Start samples of the 30 s windows (1 s overlap) covering a recording."""
+    max_samples = MAX_AUDIO_SECONDS * 16_000
+    starts = [0]
+    while starts[-1] + max_samples < num_samples:
+        starts.append(starts[-1] + max_samples - BATCH_OVERLAP_SECONDS * 16_000)
+    return starts
+
+
+def extract_frontend(model, waveform: torch.Tensor, spec: dict,
+                     device: str = "cpu", batch_size: int = 8) -> torch.Tensor:
+    """(1, N) waveform -> (T_10ms, len(layers) * D) float32 on `device`.
+
+    The front end of the multilingual models, as in their training:
+
+      dither       Gaussian noise of std `spec["dither"]`, seeded by the length
+      lead pad     `spec["lead_pad_samples"]` zeros in front (see LEAD_PAD_SAMPLES)
+      backbone     one pass, hidden states `spec["layers"]` at 20 ms; each 30 s
+                   window is normalised to zero mean / unit variance first
+                   (`spec["wave_norm"]`, the XLS-R feature extractor's rule)
+      stitch       windows joined on the global 20 ms grid (stitch_windows:
+                   no drift, however long the recording)
+      10 ms        pad frames dropped, linear upsampling x2, length fitted to
+                   T = 2 * ((N - 400) // 320 + 1), layers concatenated
+
+    A recording of up to 30 s minus the pad gives exactly the training
+    features; a longer one is upsampled once after stitching, so windows leave
+    no interpolation seams.
+    """
+    layers = list(spec["layers"])
+    lead = int(spec.get("lead_pad_samples", LEAD_PAD_SAMPLES))
+    if lead % HOP:
+        raise ValueError(f"lead_pad_samples must be a multiple of {HOP}")
+    wav = waveform[0].float().to(device)
+    n = wav.shape[0]
+    target = 2 * max(0, (n - RECEPTIVE_FIELD) // HOP + 1)
+    if target == 0:
+        return torch.zeros((0, 0), device=device)
+    dither = float(spec.get("dither", 0.0))
+    if dither:                                        # CPU generator: the same noise on every device
+        wav = wav + (dither * torch.randn(n, generator=torch.Generator().manual_seed(n))).to(device)
+    if lead:
+        wav = torch.cat([wav.new_zeros(lead), wav])
+    max_samples = MAX_AUDIO_SECONDS * 16_000
+    starts = window_starts(wav.shape[0])
+    chunks = [wav[s:s + max_samples] for s in starts]
+    if spec.get("wave_norm", True):
+        chunks = [(c - c.mean()) / torch.sqrt(c.var(unbiased=False) + 1e-7) for c in chunks]
+    dtype = next(model.parameters()).dtype
+    feats: list = [None] * len(chunks)
+
+    def run(batch):                                   # (B, n) -> (B, T20, L*D)
+        hs = model(batch.to(dtype), output_hidden_states=True).hidden_states
+        return torch.cat([hs[l] for l in layers], dim=-1).float()
+
+    with torch.no_grad():
+        full = [i for i, c in enumerate(chunks) if c.shape[0] == max_samples]
+        for b0 in range(0, len(full), batch_size):
+            idx = full[b0:b0 + batch_size]
+            out = run(torch.stack([chunks[i] for i in idx]))
+            for j, i in enumerate(idx):
+                feats[i] = out[j]
+        for i, c in enumerate(chunks):
+            if feats[i] is None:
+                feats[i] = run(c[None])[0]
+    x = stitch_windows(starts, feats)[lead // HOP:]
+    x = torch.nn.functional.interpolate(x.T.unsqueeze(0), scale_factor=2, mode="linear",
+                                        align_corners=False).squeeze(0).T
+    if len(x) >= target:
+        return x[:target]
+    return torch.cat([x, x[-1:].expand(target - len(x), -1)])
 
 
 def _read_file(path: str) -> tuple[np.ndarray, int]:
