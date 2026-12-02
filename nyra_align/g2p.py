@@ -116,6 +116,10 @@ class G2P:
     def _init_backend(self):
         from phonemizer.backend import EspeakBackend
         from phonemizer.separator import Separator
+        from .lang.espeak_g2p import select_library
+        # the installed espeak-ng when there is one (as in training), else the
+        # espeakng-loader wheel, so no system package is needed
+        select_library("system")
         self._backend = EspeakBackend(
             self.language, preserve_punctuation=False,
             with_stress=self.with_stress)
