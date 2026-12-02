@@ -11,7 +11,7 @@ A one-hour recording takes 77 s in one call (shared L40, 3.6 GB):
            selective scan with step-size bias, softplus and output gate, both
            reading and writing bfloat16 channels-last in either direction, so
            the float32 casts, transposes and flips around the scan are gone.
-           Without cupy: the mamba_ssm scan with fewer copies (~1.1x only)
+           Without cupy: the isolator package's own scan (3-4x slower)
   weights  linear weights stored in bfloat16 (autocast otherwise casts all
            64M parameters on every pass)
 
@@ -32,7 +32,9 @@ torch.compile of the blocks (~5%).
 
 Used by `Aligner(denoise=True)` / `nyra-align --denoise` on the 16 kHz audio
 before feature extraction. Needs CUDA and `pip install
-'nyra-forced-aligner[denoise]'` (inworld-voice-isolation, mamba-ssm, cupy).
+'nyra-forced-aligner[denoise]'` (inworld-voice-isolation; nothing to compile).
+The kernels above additionally need cupy for the CUDA version of the installed
+PyTorch: the extras `denoise-cu12` / `denoise-cu13` add it.
 The isolator is Inworld Voice Isolator v1 (Apache-2.0, github.com/inworld-ai/
 voice-isolator); its weights ship with the aligner models and are downloaded
 with them the first time denoising is used.
@@ -44,8 +46,12 @@ import sys
 import time
 import types
 
+import logging
+
 import torch
 import torch.nn.functional as F
+
+LOG = logging.getLogger(__name__)
 
 SR = 16000
 
@@ -157,8 +163,11 @@ def _kernels():
             import cupy as cp
             mod = cp.RawModule(code=_CUDA_SRC, options=("-std=c++14", "--use_fast_math"))   # <= 1 bf16 ulp
             _K["k"] = (mod.get_function("conv_silu"), mod.get_function("scan"), cp)
-        except Exception:  # noqa: BLE001  no cupy / no compiler: the mamba_ssm path stays
+        except Exception:  # noqa: BLE001  no usable cupy: the isolator package's scan stays
             _K["k"] = None
+            cuda = (torch.version.cuda or "12").split(".")[0]
+            LOG.warning("denoise: running without the fast CUDA kernels (3-4x slower, same result). "
+                        "For the fast path: pip install cupy-cuda%sx", cuda)
     return _K["k"]
 
 
@@ -343,5 +352,5 @@ def load_isolator(device: str = "cuda", exact: bool = False,
 
 
 def has_own_kernels() -> bool:
-    """True when the cupy CUDA kernels are in use (else the mamba_ssm scan)."""
+    """True when the cupy CUDA kernels are in use (else the isolator package's scan)."""
     return _kernels() is not None

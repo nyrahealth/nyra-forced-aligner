@@ -41,9 +41,11 @@ dependencies = [
 dev = ["pytest"]
 # Japanese word segmentation and readings (MeCab)
 ja = ["fugashi>=1.3", "unidic-lite>=1.0.8", "pykakasi>=2.2"]
-# Aligner(denoise=True): Inworld voice isolator with the fast CUDA path
-denoise = ["inworld-voice-isolation>=1.0.0", "mamba-ssm>=2.2", "causal-conv1d>=1.4",
-           "einops", "torchaudio", "cupy-cuda12x"]
+# Aligner(denoise=True): Inworld voice isolator. Pure wheels, nothing to compile.
+denoise = ["inworld-voice-isolation>=1.0.0", "einops", "torchaudio"]
+# ... plus the 3-4x faster CUDA kernels; pick the one matching your PyTorch's CUDA version
+denoise-cu12 = ["inworld-voice-isolation>=1.0.0", "einops", "torchaudio", "cupy-cuda12x"]
+denoise-cu13 = ["inworld-voice-isolation>=1.0.0", "einops", "torchaudio", "cupy-cuda13x"]
 
 [project.urls]
 Homepage = "https://nyra-labs.com/research/nyra-forced-aligner"

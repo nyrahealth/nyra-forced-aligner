@@ -2,6 +2,7 @@
 
 [![PyPI](https://img.shields.io/pypi/v/nyra-forced-aligner)](https://pypi.org/project/nyra-forced-aligner/)
 [![Models](https://img.shields.io/badge/%F0%9F%A4%97%20models-nyralabs-yellow)](https://huggingface.co/nyralabs)
+[![GitHub stars](https://img.shields.io/github/stars/nyrahealth/nyra-forced-aligner?style=social)](https://github.com/nyrahealth/nyra-forced-aligner)
 
 **Precise word timing for real speech in 16 languages, and the only forced
 aligner that puts exact timestamps on vocal sound events: fillers, laughter,
@@ -12,6 +13,10 @@ breaths, coughs and cut-off words.**
 [Code](https://github.com/nyrahealth/nyra-forced-aligner) ·
 [PyPI](https://pypi.org/project/nyra-forced-aligner/) ·
 [CrisperWhisper](https://github.com/nyrahealth/CrisperWhisper)
+
+⭐ **If the aligner is useful to you, please
+[star the repository on GitHub](https://github.com/nyrahealth/nyra-forced-aligner)**:
+it helps others find it and tells us to keep going.
 
 A forced aligner answers one question: given a recording and its transcript,
 *when* was each word said? Most aligners were built for read speech and clean
@@ -47,13 +52,23 @@ This model was built for exactly that material.
 
 ```bash
 pip install nyra-forced-aligner
-pip install "nyra-forced-aligner[ja]"        # Japanese (MeCab)
-pip install "nyra-forced-aligner[denoise]"   # voice isolator for noisy audio (CUDA)
 ```
 
-Runs on CPU, but a CUDA GPU is strongly recommended. The shared backbone
-(about 0.5 GB) and the folder of the language you ask for are downloaded from
-the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual) on first use.
+That is all: no system packages, no Kaldi, no compiler. The pronunciation
+engine (eSpeak NG) comes with the install, and audio is read in any common
+format (wav, flac, mp3, ogg) at any sample rate. Python 3.10 or newer.
+
+- **Models download themselves.** The first `Aligner(language=...)` fetches
+  the shared backbone (0.5 GB) and the folder of that language (5-12 MB) from
+  the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual); later languages only add their own folder.
+- **GPU.** A CUDA GPU is used automatically when PyTorch sees one, and is
+  strongly recommended (about 600x real time). CPU works too, at a few times
+  real time. If `torch.cuda.is_available()` is `False` on a GPU machine,
+  install the PyTorch build for your driver from
+  [pytorch.org](https://pytorch.org/get-started/locally/) first.
+- **Japanese** needs a word segmenter: `pip install "nyra-forced-aligner[ja]"`.
+- **Noisy audio** (`denoise=True`, CUDA only):
+  `pip install "nyra-forced-aligner[denoise]"`, see [Noisy audio](#noisy-audio).
 
 ## Quickstart
 
@@ -68,30 +83,45 @@ result = aligner.align("interview.wav",
                        "so i [UM] i went there on on thursday [laughter]")
 
 for w in result.words:
-    print(f"{w.start:7.3f} {w.end:7.3f}  {w.word:<12s} {w.type}")   # w / f(iller) / s(ound) / c(ut-off)
+    print(f"{w.start:7.3f} {w.end:7.3f}  {w.word:<12s} {w.type}  {w.confidence:.2f}")
+    for p in w.phones:                       # phoneme timings
+        print(f"    {p.start:7.3f} {p.end:7.3f}  {p.phone}")
 
-result.to_textgrid("interview.TextGrid")     # Praat
+result.to_textgrid("interview.TextGrid")     # Praat, with a word tier and a phone tier
 result.to_json("interview.json")
 ```
 
 Output (illustrative):
 
 ```text
-  0.410   0.580  so           w
-  0.580   0.660  i            w
-  0.660   1.120  [UM]         f
-  1.240   1.330  i            w
-  1.330   1.560  went         w
+  0.410   0.580  so           w  0.93
+      0.410   0.500  S
+      0.500   0.580  OW
+  0.580   0.660  i            w  0.88
+      0.580   0.660  AY
+  0.660   1.120  [UM]         f  0.81
+      0.660   1.120  FUM
+  1.240   1.330  i            w  0.90
+      1.240   1.330  AY
+  1.330   1.560  went         w  0.95
+      1.330   1.390  W
+      1.390   1.460  EH
+      1.460   1.510  N
+      1.510   1.560  T
   ...
-  2.870   3.640  [laughter]   s
+  2.870   3.640  [laughter]   s  0.86
+      2.870   3.640  LAU
 ```
 
-Every word also carries its phones and a `confidence` between 0 and 1.
-`result.events` returns just the fillers, sounds and cut-offs,
-`result.silences` the pauses between words.
+Every word carries its type (`w` word, `f` filler, `s` sound, `c` cut-off), a
+`confidence` between 0 and 1 and its **phones with their own start and end
+times** (ARPAbet for English, IPA for the other languages; a filler or sound
+event is one unit). `result.events` returns just the fillers, sounds and
+cut-offs, `result.silences` the pauses between words.
 
 Command line, single file or a whole corpus of paired `.wav` + `.txt`/`.lab`
-files (MFA-style layout):
+files (MFA-style layout); TextGrid and JSON output both include the phone
+timings:
 
 ```bash
 nyra-align interview.wav --text-file interview.txt --out interview.TextGrid
@@ -119,6 +149,13 @@ for w in result.words:
 pip install "nyra-forced-aligner[denoise]"
 nyra-align street_interview.wav --text-file street_interview.txt --denoise --out street_interview.TextGrid
 ```
+
+The extra installs ready-made wheels only. For the fastest isolator (3-4x
+faster, same result) add the CUDA kernels that match your PyTorch build:
+`pip install "nyra-forced-aligner[denoise-cu12]"` for CUDA 12, or
+`[denoise-cu13]` for CUDA 13 (`python -c "import torch; print(torch.version.cuda)"`
+tells you which). Without them a one-line hint is logged and everything still
+works.
 
 The isolator is loaded once per process and shared by every `Aligner`, so
 several languages can run with `denoise=True` side by side. On clean audio it
@@ -270,9 +307,9 @@ MAE in ms / share of words within 50 ms.
 `Aligner(denoise=True)` runs the
 [Inworld Voice Isolator](https://github.com/inworld-ai/voice-isolator)
 (Apache-2.0) on the audio before the features are extracted, through a faster
-inference path with the same weights (about 60x real time on one GPU). The
-weights are part of the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual) (`isolator/`, 256 MB) and are downloaded
-the first time denoising is used. It needs a CUDA GPU and
+inference path with the same weights (about 60x real time on one GPU with the
+CUDA kernels). The weights are part of the [model repository](https://huggingface.co/nyralabs/nyra_forced_aligner_multilingual) (`isolator/`, 256 MB)
+and are downloaded the first time denoising is used. It needs a CUDA GPU and
 `pip install "nyra-forced-aligner[denoise]"`.
 
 TIMIT under the same noise next to other forced aligners:
@@ -352,6 +389,22 @@ isolator/          voice isolator weights, downloaded only for denoise=True
   boundaries around them; `confidence` flags such places.
 - Accuracy is reported for English only.
 - The voice isolator needs a CUDA GPU.
+
+## Citation
+
+If you use the aligner or its timestamps in your work, please cite:
+
+```bibtex
+@misc{wagner2026noiserobustforcedalignmentspontaneous,
+      title={Noise-Robust Forced Alignment for Spontaneous Speech},
+      author={Laurin Wagner and Mario Zusag},
+      year={2026},
+      eprint={2610.22583},
+      archivePrefix={arXiv},
+      primaryClass={cs.LG},
+      url={https://arxiv.org/abs/2610.22583},
+}
+```
 
 ## License
 
